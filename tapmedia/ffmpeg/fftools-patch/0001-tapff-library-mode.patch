@@ -1,0 +1,253 @@
+diff --color -ru a/fftools/ffmpeg.c b/fftools/ffmpeg.c
+--- a/fftools/ffmpeg.c	2026-12-07 10:52:45
++++ b/fftools/ffmpeg.c	2026-12-07 11:07:11
+@@ -134,6 +134,9 @@
+ 
+ void term_exit(void)
+ {
++#if TAPFF_LIB
++    return;
++#endif
+     av_log(NULL, AV_LOG_QUIET, "%s", "");
+     term_exit_sigsafe();
+ }
+@@ -204,6 +207,9 @@
+ 
+ void term_init(void)
+ {
++#if TAPFF_LIB
++    return;
++#else
+ #if defined __linux__
+     struct sigaction action = {0};
+     action.sa_handler = sigterm_handler;
+@@ -258,6 +264,7 @@
+ #if HAVE_SETCONSOLECTRLHANDLER
+     SetConsoleCtrlHandler((PHANDLER_ROUTINE) CtrlHandler, TRUE);
+ #endif
++#endif /* TAPFF_LIB */
+ }
+ 
+ /* read a key without blocking */
+@@ -583,6 +590,8 @@
+     }
+ }
+ 
++static int64_t report_last_time = -1;
++static int report_first_report = 1;
+ static void print_report(int is_last_report, int64_t timer_start, int64_t cur_time, int64_t pts)
+ {
+     AVBPrint buf, buf_script;
+@@ -590,8 +599,6 @@
+     int vid;
+     double bitrate;
+     double speed;
+-    static int64_t last_time = -1;
+-    static int first_report = 1;
+     uint64_t nb_frames_dup = 0, nb_frames_drop = 0;
+     int mins, secs, ms, us;
+     int64_t hours;
+@@ -603,13 +610,13 @@
+         return;
+ 
+     if (!is_last_report) {
+-        if (last_time == -1) {
+-            last_time = cur_time;
++        if (report_last_time == -1) {
++            report_last_time = cur_time;
+         }
+-        if (((cur_time - last_time) < stats_period && !first_report) ||
+-            (first_report && atomic_load(&nb_output_dumped) < nb_output_files))
++        if (((cur_time - report_last_time) < stats_period && !report_first_report) ||
++            (report_first_report && atomic_load(&nb_output_dumped) < nb_output_files))
+             return;
+-        last_time = cur_time;
++        report_last_time = cur_time;
+     }
+ 
+     t = (cur_time-timer_start) / 1000000.0;
+@@ -742,7 +749,7 @@
+         }
+     }
+ 
+-    first_report = 0;
++    report_first_report = 0;
+ }
+ 
+ static void print_stream_maps(void)
+@@ -833,14 +840,14 @@
+ #endif
+ }
+ 
++static int64_t keyboard_last_time;
+ static int check_keyboard_interaction(int64_t cur_time)
+ {
+     int i, key;
+-    static int64_t last_time;
+     /* read_key() returns 0 on EOF */
+-    if (cur_time - last_time >= 100000) {
++    if (cur_time - keyboard_last_time >= 100000) {
+         key =  read_key();
+-        last_time = cur_time;
++        keyboard_last_time = cur_time;
+     }else
+         key = -1;
+     if (key == 'q') {
+@@ -928,6 +935,9 @@
+             if (check_keyboard_interaction(cur_time) < 0)
+                 break;
+ 
++#if TAPFF_LIB
++        tapff_report_progress(transcode_ts);
++#endif
+         /* dump report by using the output first video and audio streams */
+         print_report(0, timer_start, cur_time, transcode_ts);
+     }
+@@ -942,6 +952,9 @@
+ 
+     term_exit();
+ 
++#if TAPFF_LIB
++    tapff_report_progress(transcode_ts);
++#endif
+     /* dump report by using the first video and audio streams */
+     print_report(1, timer_start, av_gettime_relative(), transcode_ts);
+ 
+@@ -992,13 +1005,49 @@
+ #endif
+ }
+ 
++#if TAPFF_LIB
++/* Chạy lặp trong cùng process: đưa mọi biến toàn cục của fftools về mặc định. */
++void tapff_cancel(void)
++{
++    received_sigterm = SIGTERM;
++    received_nb_signals++;
++}
++
++static void ffmpeg_reset_globals(void)
++{
++    atomic_store(&nb_output_dumped, 0);
++    memset(&current_time, 0, sizeof(current_time));
++    progress_avio = NULL;
++    vstats_file = NULL;
++    input_files = NULL;   nb_input_files = 0;
++    output_files = NULL;  nb_output_files = 0;
++    filtergraphs = NULL;  nb_filtergraphs = 0;
++    decoders = NULL;      nb_decoders = 0;
++    received_sigterm = 0;
++    received_nb_signals = 0;
++    atomic_store(&transcode_init_done, 0);
++    ffmpeg_exited = 0;
++    copy_ts_first_pts = AV_NOPTS_VALUE;
++    report_last_time = -1;
++    report_first_report = 1;
++    keyboard_last_time = 0;
++    ffmpeg_opt_reset_globals();
++    hide_banner = 0;
++}
++
++int ffmpeg_main(int argc, char **argv)
++#else
+ int main(int argc, char **argv)
++#endif
+ {
+     Scheduler *sch = NULL;
+ 
+     int ret;
+     BenchmarkTimeStamps ti;
+ 
++#if TAPFF_LIB
++    ffmpeg_reset_globals();
++#endif
+     init_dynload();
+ 
+     setvbuf(stderr,NULL,_IONBF,0); /* win32 runtime needs this */
+@@ -1037,7 +1086,7 @@
+         goto finish;
+     }
+ 
+-#if CONFIG_MEDIACODEC
++#if CONFIG_MEDIACODEC && !TAPFF_LIB /* trong process app threadpool binder đã chạy; thu nhỏ pool có thể abort (Android 15+) */
+     android_binder_threadpool_init_if_required();
+ #endif
+ 
+@@ -1058,6 +1107,11 @@
+           (ret == FFMPEG_ERROR_RATE_EXCEEDED) ?  69 : ret;
+ 
+ finish:
++#if TAPFF_LIB
++    /* huỷ lúc đang mở input/output trả AVERROR_EXIT qua goto finish: vẫn phải là 255 */
++    if (received_nb_signals)
++        ret = 255;
++#endif
+     if (ret == AVERROR_EXIT)
+         ret = 0;
+ 
+diff --color -ru a/fftools/ffmpeg.h b/fftools/ffmpeg.h
+--- a/fftools/ffmpeg.h	2026-12-07 10:52:45
++++ b/fftools/ffmpeg.h	2026-12-07 10:54:21
+@@ -794,6 +794,15 @@
+ void term_init(void);
+ void term_exit(void);
+ 
++/* tapmedia: cây fftools này chỉ build dạng thư viện (libtapffmpeg.so) */
++#define TAPFF_LIB 1
++#if TAPFF_LIB
++int  ffmpeg_main(int argc, char **argv);
++void ffmpeg_opt_reset_globals(void);
++void tapff_cancel(void);
++void tapff_report_progress(int64_t out_time_us); /* tapff.c */
++#endif
++
+ void show_usage(void);
+ 
+ int check_avoptions_used(const AVDictionary *opts, const AVDictionary *opts_used,
+diff --color -ru a/fftools/ffmpeg_opt.c b/fftools/ffmpeg_opt.c
+--- a/fftools/ffmpeg_opt.c	2026-12-07 10:52:45
++++ b/fftools/ffmpeg_opt.c	2026-12-07 11:07:11
+@@ -87,6 +87,44 @@
+ int copy_unknown_streams = 0;
+ int recast_media = 0;
+ 
++#if TAPFF_LIB
++void ffmpeg_opt_reset_globals(void)
++{
++    filter_hw_device = NULL;
++    vstats_filename = NULL;
++    dts_delta_threshold = 10;
++    dts_error_threshold = 3600*30;
++    frame_drop_threshold = 0;
++    do_benchmark = 0;
++    do_benchmark_all = 0;
++    do_hex_dump = 0;
++    do_pkt_dump = 0;
++    copy_ts = 0;
++    start_at_zero = 0;
++    copy_tb = -1;
++    debug_ts = 0;
++    exit_on_error = 0;
++    abort_on_flags = 0;
++    print_stats = -1;
++    stdin_interaction = 0; /* không có terminal: không đọc fd 0, không hỏi ghi đè */
++    max_error_rate = 2.0/3;
++    filter_nbthreads = NULL;
++    filter_complex_nbthreads = 0;
++    filter_buffered_frames = 0;
++    vstats_version = 2;
++    print_graphs = 0;
++    print_graphs_file = NULL;
++    print_graphs_format = NULL;
++    auto_conversion_filters = 1;
++    stats_period = 500000;
++    file_overwrite = 0;
++    no_file_overwrite = 0;
++    ignore_unknown_streams = 0;
++    copy_unknown_streams = 0;
++    recast_media = 0;
++}
++#endif
++
+ // this struct is passed as the optctx argument
+ // to func_arg() for global options
+ typedef struct GlobalOptionsContext {
