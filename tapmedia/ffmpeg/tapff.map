@@ -1,0 +1,9 @@
+{
+  global:
+    tapff_*;
+    av*;
+    sws_*;
+    swr_*;
+  local:
+    *;
+};
